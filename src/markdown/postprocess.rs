@@ -25,7 +25,10 @@ pub(crate) fn clean_markdown(mut text: String, options: &MarkdownOptions) -> Str
     // Remove standalone page numbers
     if options.remove_page_numbers {
         text = remove_page_numbers(&text);
+        text = drop_running_title_lines(&text);
     }
+
+    text = join_column_split_paragraphs(&text);
 
     // Format URLs as markdown links
     if options.format_urls {
@@ -147,7 +150,118 @@ fn fix_hyphenation(text: &str) -> String {
         })
         .to_string();
 
+    let result = join_unicode_hyphen_breaks(&result);
     dehyphenate_line_breaks(&result)
+}
+
+/// Whether a Markdown block is ordinary paragraph prose (not a heading,
+/// list, table, quote, fence, image or emphasis-only label).
+fn is_plain_paragraph(block: &str) -> bool {
+    let t = block.trim_start();
+    !t.is_empty()
+        && !block.contains('\n')
+        && !t.starts_with(['#', '|', '>', '-', '*', '+', '!', '`', '<', '['])
+        && !t.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+/// Rejoin a paragraph that a column or page break split in two.
+///
+/// Reading order emits the bottom of one column and the top of the next as
+/// separate paragraphs even when the sentence runs on ("A system that could"
+/// / "identify them early, ..."). A paragraph that ends without closing
+/// punctuation, directly followed by one that starts with a lowercase letter,
+/// is one paragraph: real paragraphs neither end mid-clause nor open in
+/// lowercase.
+fn join_column_split_paragraphs(text: &str) -> String {
+    if !text.contains("\n\n") {
+        return text.to_string();
+    }
+    let trailing_newline = text.ends_with('\n');
+    let mut blocks: Vec<String> = Vec::new();
+    for block in text.trim_end_matches('\n').split("\n\n") {
+        let joins = blocks.last().is_some_and(|prev: &String| {
+            let prev_t = prev.trim_end();
+            is_plain_paragraph(prev_t)
+                && is_plain_paragraph(block)
+                && prev_t.chars().count() >= 40
+                && prev_t
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_alphabetic() || c == ',')
+                && block
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_lowercase)
+        });
+        if joins {
+            let prev = blocks.last_mut().expect("checked");
+            let trimmed = prev.trim_end().to_string();
+            *prev = format!("{trimmed} {}", block.trim_start());
+        } else {
+            blocks.push(block.to_string());
+        }
+    }
+    let mut out = blocks.join("\n\n");
+    if trailing_newline {
+        out.push('\n');
+    }
+    out
+}
+
+/// Drop running-head lines that repeat the document title.
+///
+/// A running head printed on only one or two pages escapes repetition-based
+/// furniture detection, but when it is exactly the text of the document's
+/// first `#` heading it carries no content: remove such standalone lines.
+fn drop_running_title_lines(text: &str) -> String {
+    let Some(title) = text
+        .lines()
+        .find_map(|l| l.strip_prefix("# "))
+        .map(|t| t.trim().to_string())
+    else {
+        return text.to_string();
+    };
+    if title.split_whitespace().count() < 3 {
+        return text.to_string();
+    }
+    let kept: Vec<&str> = text
+        .split("\n\n")
+        .filter(|block| !block.trim().eq_ignore_ascii_case(&title))
+        .collect();
+    kept.join("\n\n")
+}
+
+/// Rejoin words broken with U+2010 HYPHEN at line ends ("thir‐ teen").
+///
+/// Layout engines that emit U+2010 for discretionary breaks usually set
+/// compound hyphens as ASCII '-'. When the document never uses U+2010 inside
+/// a word, every "x‐ y" is such a break and joins plain. Otherwise U+2010 is a
+/// real hyphen in this document, so the break is normalised to '-' and left
+/// to the vocabulary policy of [`dehyphenate_line_breaks`].
+fn join_unicode_hyphen_breaks(text: &str) -> String {
+    use once_cell::sync::Lazy;
+    if !text.contains('\u{2010}') {
+        return text.to_string();
+    }
+    static INTERNAL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\p{L}\x{2010}\p{L}").unwrap());
+    static BREAK_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(\p{L})\x{2010}(\*{0,2}) (\*{0,2})(\p{L})").unwrap());
+    let discretionary = !INTERNAL_RE.is_match(text);
+    BREAK_RE
+        .replace_all(text, |caps: &regex::Captures| {
+            let (a, open, close, b) = (&caps[1], &caps[2], &caps[3], &caps[4]);
+            if !discretionary {
+                return format!("{a}-{open} {close}{b}");
+            }
+            if open == close {
+                // "Bap‐** **tist": the emphasis was split with the word.
+                format!("{a}{b}")
+            } else {
+                caps[0].to_string()
+            }
+        })
+        .to_string()
 }
 
 /// What a line-break hyphen pair should become. Policy output only — how the
@@ -506,6 +620,42 @@ fn format_urls(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discretionary_unicode_hyphen_breaks_join() {
+        let out = join_unicode_hyphen_breaks(
+            "over thir\u{2010} teen months, ex-growth, Bap\u{2010}** **tist",
+        );
+        assert_eq!(out, "over thirteen months, ex-growth, Baptist");
+    }
+
+    #[test]
+    fn column_split_paragraph_rejoins() {
+        let input = "They are hard to see in time. A system that could\n\nidentify them early would be valuable.\n\n## Next\n\nlowercase after heading stays.\n";
+        assert_eq!(
+            join_column_split_paragraphs(input),
+            "They are hard to see in time. A system that could identify them early would be valuable.\n\n## Next\n\nlowercase after heading stays.\n"
+        );
+        let finished =
+            "A complete paragraph ends with a period here.\n\nlowercase start stays apart.";
+        assert_eq!(join_column_split_paragraphs(finished), finished);
+    }
+
+    #[test]
+    fn running_title_line_dropped() {
+        let input =
+            "# Identifying Regime Shifts\n\nBody.\n\nIdentifying Regime Shifts\n\nMore body.";
+        assert_eq!(
+            drop_running_title_lines(input),
+            "# Identifying Regime Shifts\n\nBody.\n\nMore body."
+        );
+    }
+
+    #[test]
+    fn real_unicode_hyphens_defer_to_vocabulary_policy() {
+        let out = join_unicode_hyphen_breaks("a six\u{2010}month plan; six\u{2010} month");
+        assert_eq!(out, "a six\u{2010}month plan; six- month");
+    }
 
     #[test]
     fn fidelity_profile_preserves_dot_leaders() {

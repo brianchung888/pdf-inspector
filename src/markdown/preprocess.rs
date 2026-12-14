@@ -41,13 +41,63 @@ fn effective_heading_level(
     }
 
     // Fall back to font-size heuristic
-    let font = line.items.first().map(|i| i.font_size).unwrap_or(base_size);
+    let font = crate::markdown::analysis::line_heading_font_size(line).unwrap_or(base_size);
     detect_header_level(
         font,
         base_size,
         heading_tiers,
         crate::markdown::analysis::line_is_mostly_bold(line),
     )
+}
+
+/// Attach a standalone section label ("1", "A3", "2.1") to the heading title
+/// set beside it in a larger font.
+///
+/// Many layouts set the section number smaller than the title and align it
+/// to the title's cap height, so the two land on different baselines and
+/// become separate lines. Left apart, the label reads as a list marker and
+/// the title as its continuation, so neither becomes a heading. The pair is
+/// merged when the title follows the label on the same page, sits to its
+/// right within a few em, its baseline lies within one title em, and its
+/// size is clearly larger than both the label and the body text.
+pub(crate) fn merge_section_labels(lines: Vec<TextLine>, base_size: f32) -> Vec<TextLine> {
+    let mut result: Vec<TextLine> = Vec::with_capacity(lines.len());
+    let mut iter = lines.into_iter().peekable();
+    while let Some(line) = iter.next() {
+        let label = match line.items.as_slice() {
+            [only] if crate::markdown::analysis::is_section_label(only.text.trim()) => {
+                Some(only.clone())
+            }
+            _ => None,
+        };
+        if let (Some(label), Some(next)) = (label, iter.peek()) {
+            if let Some(title) = next.items.first() {
+                let em = title.font_size;
+                let title_y = title.y;
+                let label_right = label.x + label.width;
+                let pairs = next.page == line.page
+                    && em > label.font_size * 1.2
+                    && em >= base_size * 1.2
+                    && (line.y - next.y).abs() <= em
+                    && title.x >= label_right - 0.5
+                    && title.x - label_right <= em * 3.0;
+                if pairs {
+                    let mut title_line = iter.next().expect("peeked");
+                    let mut label = label;
+                    // Line rendering would treat the smaller, raised label as
+                    // an attached superscript; put it on the title's baseline
+                    // at the title's size so it reads as the separate word it is.
+                    label.y = title_y;
+                    label.font_size = em;
+                    title_line.items.insert(0, label);
+                    result.push(title_line);
+                    continue;
+                }
+            }
+        }
+        result.push(line);
+    }
+    result
 }
 
 /// Merge consecutive heading lines at the same level into a single line.
@@ -72,7 +122,8 @@ pub(crate) fn merge_heading_lines(
 
     for line in lines {
         let line_level = effective_heading_level(&line, base_size, heading_tiers, struct_roles);
-        let line_font = line.items.first().map(|i| i.font_size).unwrap_or(base_size);
+        let line_font =
+            crate::markdown::analysis::line_heading_font_size(&line).unwrap_or(base_size);
 
         // Check if the previous line is a heading at the same level on the same page
         let should_merge = if let (Some(prev), Some(curr_level)) = (result.last(), line_level) {

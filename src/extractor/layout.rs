@@ -1770,8 +1770,34 @@ fn page_number_removal_mask(items: &[TextItem], document_page_count: usize) -> V
     candidate_values
         .iter()
         .enumerate()
-        .map(|(index, value)| explicit_folio[index] || (value.is_some() && !contextual[index]))
+        .map(|(index, value)| {
+            let removable = explicit_folio[index] || (value.is_some() && !contextual[index]);
+            removable && !is_heading_section_label(items, index)
+        })
         .collect()
+}
+
+/// Whether a numeric candidate is the section number of a heading set beside
+/// it: a strictly larger-font item starts just to its right (within three of
+/// the heading's em) on nearly the same baseline. A section heading at the
+/// top of a page ("2" + "What a regime shift is") otherwise looks exactly
+/// like a top-edge folio.
+fn is_heading_section_label(items: &[TextItem], index: usize) -> bool {
+    let label = &items[index];
+    if page_number_value(label).is_none() {
+        return false;
+    }
+    let right = label.x + label.width;
+    items.iter().enumerate().any(|(j, other)| {
+        let em = other.font_size;
+        j != index
+            && other.page == label.page
+            && em > label.font_size * 1.2
+            && other.text.chars().any(char::is_alphabetic)
+            && (other.y - label.y).abs() <= em
+            && other.x >= right - 0.5
+            && other.x - right <= em * 3.0
+    })
 }
 
 /// Return whether selected-page extraction contains a page-edge number whose
@@ -2516,13 +2542,13 @@ fn order_columns_with_policy(
                     .fold(f32::INFINITY, f32::min);
                 let margin = 5.0;
 
-                let mut above: Vec<TextLine> = Vec::new();
+                let mut above_spanning: Vec<TextLine> = Vec::new();
                 let mut below_spanning: Vec<TextLine> = Vec::new();
 
                 // Spanning items: above or below the column region
                 for line in spanning_lines {
                     if line.y > col_top + margin {
-                        above.push(line);
+                        above_spanning.push(line);
                     } else {
                         below_spanning.push(line);
                     }
@@ -2531,21 +2557,22 @@ fn order_columns_with_policy(
                 // Column stragglers above col_top go to "above";
                 // below col_top they stay with their column to avoid
                 // re-interleaving when sorted by Y.
+                let mut col_above: Vec<Vec<TextLine>> = vec![Vec::new(); core_columns.len()];
                 let mut col_below: Vec<Vec<TextLine>> = vec![Vec::new(); core_columns.len()];
                 for (ci, stragglers) in col_stragglers.into_iter().enumerate() {
                     for line in stragglers {
                         if line.y > col_top + margin {
-                            above.push(line);
+                            col_above[ci].push(line);
                         } else {
                             col_below[ci].push(line);
                         }
                     }
                 }
 
-                above.sort_by(|a, b| b.y.total_cmp(&a.y));
+                above_spanning.sort_by(|a, b| b.y.total_cmp(&a.y));
                 below_spanning.sort_by(|a, b| b.y.total_cmp(&a.y));
 
-                all_lines.extend(above);
+                all_lines.extend(interleave_above_region(above_spanning, col_above));
                 for col in core_columns {
                     all_lines.extend(col);
                 }
@@ -2593,6 +2620,71 @@ fn order_columns_with_policy(
     }
 
     all_lines
+}
+
+/// Order the part of a newspaper page above its core columns.
+///
+/// Spanning lines (headings, full-width captions) cut that region into
+/// vertical segments. When a column carries running prose within a segment,
+/// each column is its own text flow and is emitted whole — left column, then
+/// right — because Y-merging would splice two paragraphs line by line. A
+/// segment of short cells (label/value pairs, a key beside its figure) keeps
+/// the Y order, which pairs each row's cells. Spanning lines stay at their Y
+/// position.
+fn interleave_above_region(
+    spanning_desc: Vec<TextLine>,
+    col_above: Vec<Vec<TextLine>>,
+) -> Vec<TextLine> {
+    let mut columns: Vec<std::collections::VecDeque<TextLine>> = col_above
+        .into_iter()
+        .map(|mut lines| {
+            lines.sort_by(|a, b| b.y.total_cmp(&a.y));
+            lines.into()
+        })
+        .collect();
+    let mut out = Vec::new();
+    let emit_segment = |columns: &mut Vec<std::collections::VecDeque<TextLine>>,
+                        out: &mut Vec<TextLine>,
+                        limit: Option<f32>| {
+        let segment: Vec<Vec<TextLine>> = columns
+            .iter_mut()
+            .map(|col| {
+                let mut taken = Vec::new();
+                while col
+                    .front()
+                    .is_some_and(|line| limit.is_none_or(|y| line.y > y))
+                {
+                    taken.push(col.pop_front().expect("front checked"));
+                }
+                taken
+            })
+            .collect();
+        if segment.iter().any(|lines| lines_are_prose_flow(lines)) {
+            for lines in segment {
+                out.extend(lines);
+            }
+        } else {
+            let mut merged: Vec<TextLine> = segment.into_iter().flatten().collect();
+            merged.sort_by(|a, b| b.y.total_cmp(&a.y));
+            out.extend(merged);
+        }
+    };
+    for line in spanning_desc {
+        emit_segment(&mut columns, &mut out, Some(line.y));
+        out.push(line);
+    }
+    emit_segment(&mut columns, &mut out, None);
+    out
+}
+
+/// A run of lines reads as a paragraph flow: at least three lines, and at
+/// least half of them, carry six or more words.
+fn lines_are_prose_flow(lines: &[TextLine]) -> bool {
+    let wordy = lines
+        .iter()
+        .filter(|line| line.text().split_whitespace().count() >= 6)
+        .count();
+    wordy >= 3 && wordy * 2 >= lines.len()
 }
 
 /// One horizontal slice of a page produced by [`split_into_y_bands`]. Items
