@@ -11062,3 +11062,89 @@ fn test_renumbered_subset_whose_program_reads_the_renumbered_codes_is_remapped()
     );
     assert_eq!(read, ["(2)(4)"]);
 }
+
+// ---------------------------------------------------------------------------
+// Two-column reading order (upstream #219 / #498)
+// ---------------------------------------------------------------------------
+
+/// A compact two-column page in the shape of a paper's appendix: three
+/// examples, each a full-width heading over a left and a right prose column,
+/// with the last example longest. Body text is 8.5pt (below the 9pt cutoff
+/// that used to hide it from body-size statistics) and the page opens with a
+/// section number set smaller than, and raised against, its title.
+fn make_two_column_appendix_pdf() -> Vec<u8> {
+    let mut content = String::new();
+    let mut text = |x: f32, y: f32, size: f32, s: &str| {
+        content.push_str(&format!("BT /F1 {size} Tf {x} {y} Td ({s}) Tj ET\n"));
+    };
+    text(44.0, 790.0, 8.0, "2");
+    text(64.0, 785.5, 15.0, "Second Section Title");
+    let mut y = 760.0;
+    for (band, rows) in [(1, 5), (2, 5), (3, 12)] {
+        text(
+            44.0,
+            y,
+            12.0,
+            &format!("Example {band} heading that runs right across both of the page columns"),
+        );
+        y -= 20.0;
+        for row in 0..rows {
+            let ly = y - row as f32 * 11.0;
+            text(
+                44.0,
+                ly,
+                8.5,
+                &format!("left{band} row{row} keeps the steady prose flowing onward and down"),
+            );
+            text(
+                309.0,
+                ly,
+                8.5,
+                &format!("right{band} row{row} keeps the steady prose flowing onward and down"),
+            );
+        }
+        y -= rows as f32 * 11.0 + 18.0;
+    }
+    make_text_pdf(&content, "0 0 595 842")
+}
+
+#[test]
+fn two_column_bands_read_column_by_column() {
+    let pdf = make_two_column_appendix_pdf();
+    let md = process_pdf_mem(&pdf)
+        .expect("convert PDF to markdown")
+        .markdown
+        .expect("markdown output");
+
+    let heading = md
+        .lines()
+        .find(|l| l.contains("Second Section Title"))
+        .expect("section heading present");
+    assert!(
+        heading.starts_with('#') && heading.contains("2 Second Section Title"),
+        "section number must pair with its title as one heading: {heading:?}\n{md}"
+    );
+
+    for (band, rows) in [(1, 5), (2, 5), (3, 12)] {
+        let pos = |side: &str, row: usize| {
+            md.find(&format!("{side}{band} row{row} "))
+                .unwrap_or_else(|| panic!("{side}{band} row{row} missing\n{md}"))
+        };
+        let left: Vec<usize> = (0..rows).map(|r| pos("left", r)).collect();
+        let right: Vec<usize> = (0..rows).map(|r| pos("right", r)).collect();
+        assert!(
+            left.windows(2).all(|w| w[0] < w[1]) && right.windows(2).all(|w| w[0] < w[1]),
+            "band {band}: rows out of order\n{md}"
+        );
+        // No right-column line may be spliced into the left column's flow.
+        let left_span = &md[left[0]..left[rows - 1]];
+        assert!(
+            !left_span.contains("right"),
+            "band {band}: columns interleaved\n{md}"
+        );
+        assert!(
+            left[rows - 1] < right[0],
+            "band {band}: left column must precede right column\n{md}"
+        );
+    }
+}

@@ -771,6 +771,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
 
     // Merge drop caps with following text
     let lines = merge_drop_caps(lines, base_size);
+    let lines = super::preprocess::merge_section_labels(lines, base_size);
 
     // Discover heading tiers for this document
     let heading_tiers = compute_heading_tiers(&lines, base_size);
@@ -1135,7 +1136,8 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
             && !is_heading_fragment(plain_trimmed)
             && toc_suppress_page != Some(line.page)
         {
-            let line_font_size = line.items.first().map(|i| i.font_size).unwrap_or(base_size);
+            let line_font_size =
+                crate::markdown::analysis::line_heading_font_size(line).unwrap_or(base_size);
             detect_header_level(
                 line_font_size,
                 base_size,
@@ -1450,6 +1452,7 @@ pub fn to_markdown_from_lines(lines: Vec<TextLine>, options: MarkdownOptions) ->
 
     // Merge drop caps with following text
     let lines = merge_drop_caps(lines, base_size);
+    let lines = super::preprocess::merge_section_labels(lines, base_size);
 
     // Discover heading tiers for this document
     let heading_tiers = compute_heading_tiers(&lines, base_size);
@@ -1582,7 +1585,8 @@ pub fn to_markdown_from_lines(lines: Vec<TextLine>, options: MarkdownOptions) ->
             && toc_suppress_page != Some(line.page)
             && !(options.detect_code && super::classify::line_is_monospace(line))
         {
-            let line_font_size = line.items.first().map(|i| i.font_size).unwrap_or(base_size);
+            let line_font_size =
+                crate::markdown::analysis::line_heading_font_size(line).unwrap_or(base_size);
             if let Some(header_level) = detect_header_level(
                 line_font_size,
                 base_size,

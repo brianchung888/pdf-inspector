@@ -28,15 +28,55 @@ pub(crate) fn font_size_rarity(font_size: f32, stats: &FontStats) -> f32 {
     1.0 - (count as f32 / stats.total_lines as f32)
 }
 
+/// Sizes that may define the body font, from `(size, text)` samples.
+///
+/// Text under 9pt is usually footnotes, captions, folios and table figures,
+/// so it is left out — unless it is the document's running prose: compact
+/// two-column papers set body text at 8–9pt, and dropping it would crown a
+/// heading size as "body" and erase every heading tier. A sub-9pt size counts
+/// again only when it alone covers at least half of all samples and most of
+/// its samples read as prose (five or more words). Forms scatter many small
+/// label sizes and data sheets fill pages with small numeric rows; neither
+/// passes.
+fn body_size_candidates(samples: &[(f32, &str)]) -> Vec<f32> {
+    const SMALL: f32 = 9.0;
+    const FLOOR: f32 = 4.0;
+    let mut hist: HashMap<i32, (usize, usize)> = HashMap::new();
+    let mut total = 0usize;
+    for &(s, text) in samples.iter().filter(|(s, _)| *s >= FLOOR) {
+        let entry = hist.entry((s * 10.0) as i32).or_insert((0, 0));
+        entry.0 += 1;
+        let words = text
+            .split_whitespace()
+            .filter(|w| w.chars().any(char::is_alphabetic))
+            .count();
+        if words >= 5 {
+            entry.1 += 1;
+        }
+        total += 1;
+    }
+    let small_body = hist.iter().any(|(&key, &(count, prose))| {
+        (key as f32) < SMALL * 10.0 && count * 2 >= total && prose * 5 >= count * 3
+    });
+    let floor = if small_body { FLOOR } else { SMALL };
+    samples
+        .iter()
+        .map(|&(s, _)| s)
+        .filter(|&s| s >= floor)
+        .collect()
+}
+
 /// Calculate font stats directly from items (before grouping into lines)
 pub(crate) fn calculate_font_stats_from_items(items: &[TextItem]) -> FontStats {
     let mut size_counts: HashMap<i32, usize> = HashMap::new();
 
-    for item in items {
-        if item.font_size >= 9.0 {
-            let size_key = (item.font_size * 10.0) as i32;
-            *size_counts.entry(size_key).or_insert(0) += 1;
-        }
+    let samples: Vec<(f32, &str)> = items
+        .iter()
+        .map(|item| (item.font_size, item.text.as_str()))
+        .collect();
+    for size in body_size_candidates(&samples) {
+        let size_key = (size * 10.0) as i32;
+        *size_counts.entry(size_key).or_insert(0) += 1;
     }
 
     let total_lines = size_counts.values().sum();
@@ -61,15 +101,17 @@ pub(crate) fn calculate_font_stats_from_items(items: &[TextItem]) -> FontStats {
 pub(crate) fn calculate_font_stats(lines: &[TextLine]) -> FontStats {
     let mut size_counts: HashMap<i32, usize> = HashMap::new();
 
-    for line in lines {
-        // Count once per line (first item) to give each line equal weight
-        // Prevents small captions/footnotes from skewing the base
-        if let Some(first) = line.items.first() {
-            if first.font_size >= 9.0 {
-                let size_key = (first.font_size * 10.0) as i32;
-                *size_counts.entry(size_key).or_insert(0) += 1;
-            }
-        }
+    // Count once per line (first item) to give each line equal weight
+    // Prevents small captions/footnotes from skewing the base
+    let texts: Vec<String> = lines.iter().map(|line| line.text()).collect();
+    let samples: Vec<(f32, &str)> = lines
+        .iter()
+        .zip(&texts)
+        .filter_map(|(line, text)| line.items.first().map(|i| (i.font_size, text.as_str())))
+        .collect();
+    for size in body_size_candidates(&samples) {
+        let size_key = (size * 10.0) as i32;
+        *size_counts.entry(size_key).or_insert(0) += 1;
     }
 
     let total_lines = size_counts.values().sum();
@@ -693,8 +735,8 @@ pub(crate) fn compute_heading_tiers(lines: &[TextLine], base_size: f32) -> Vec<f
     let mut heading_sizes: Vec<f32> = Vec::new();
 
     for line in lines {
-        if let Some(first) = line.items.first() {
-            if first.font_size / base_size >= 1.2 {
+        if let Some(size) = line_heading_font_size(line) {
+            if size / base_size >= 1.2 {
                 // Digit-only lines (page numbers, issue numbers) must not
                 // define heading tiers: a large bold folio claims tier 0 and
                 // blocks the bold-size fallback for the document's real
@@ -704,7 +746,7 @@ pub(crate) fn compute_heading_tiers(lines: &[TextLine], base_size: f32) -> Vec<f
                 if !t.is_empty() && t.chars().all(|c| !c.is_alphabetic()) {
                     continue;
                 }
-                heading_sizes.push(first.font_size);
+                heading_sizes.push(size);
             }
         }
     }
@@ -758,6 +800,38 @@ pub(crate) fn line_is_mostly_bold(line: &TextLine) -> bool {
         (b + if it.is_bold { n } else { 0 }, t + n)
     });
     total > 0 && bold * 2 >= total
+}
+
+/// Font size that decides whether a line is a heading.
+///
+/// Normally the first item's size. Numbered headings are often set with a
+/// small section label before a larger title ("1" at 8.5pt + "Introduction"
+/// at 15.8pt); the label must not demote the title to body size, so a short
+/// label token followed by a strictly larger item yields that item's size.
+pub(crate) fn line_heading_font_size(line: &TextLine) -> Option<f32> {
+    let first = line.items.first()?;
+    if let Some(next) = line.items.get(1) {
+        if is_section_label(first.text.trim()) && next.font_size > first.font_size * 1.2 {
+            return Some(next.font_size);
+        }
+    }
+    Some(first.font_size)
+}
+
+/// A bare section label: "1", "12", "A3", "2.1", "IV" (at most 5 chars,
+/// digits with optional dots, optionally led by one uppercase letter).
+pub(crate) fn is_section_label(t: &str) -> bool {
+    let t = t.trim_end_matches(['.', ')', ':']);
+    if t.is_empty() || t.chars().count() > 5 {
+        return false;
+    }
+    let rest = t
+        .strip_prefix(|c: char| c.is_ascii_uppercase())
+        .unwrap_or(t);
+    let numeric = !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && rest.chars().next().is_some_and(|c| c.is_ascii_digit());
+    numeric || crate::markdown::heading::roman_value(t).is_some()
 }
 
 /// Detect header level from font size using document-specific heading tiers.
